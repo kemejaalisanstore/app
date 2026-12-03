@@ -2,6 +2,7 @@ import { asc, desc, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@/db";
 import { products, productStocks, stockMutations } from "@/db/schema";
+import { getAlisanSizeOrder, matchAlisanSize } from "@/lib/alisan-sizes";
 import { requireSession } from "@/lib/auth";
 
 export async function GET() {
@@ -43,8 +44,33 @@ export async function GET() {
     stocksByProduct.set(s.productId, existing);
   }
 
+  // Ensure existing products have the 13½ size entry so it's immediately usable everywhere.
+  const missingXxs: { productId: number; sizeLabel: string; qty: number }[] = [];
+  for (const p of productList) {
+    const existing = stocksByProduct.get(p.id) || [];
+    if (
+      existing.length > 0 &&
+      !matchAlisanSize("13½", existing.map((s) => s.sizeLabel))
+    ) {
+      missingXxs.push({ productId: p.id, sizeLabel: "13½", qty: 0 });
+    }
+  }
+  if (missingXxs.length > 0) {
+    const inserted = await db
+      .insert(productStocks)
+      .values(missingXxs)
+      .returning();
+    for (const s of inserted) {
+      const existing = stocksByProduct.get(s.productId) || [];
+      existing.push(s);
+      stocksByProduct.set(s.productId, existing);
+    }
+  }
+
   const enriched = productList.map((p) => {
-    const sizes = stocksByProduct.get(p.id) || [];
+    const sizes = [...(stocksByProduct.get(p.id) || [])].sort(
+      (a, b) => getAlisanSizeOrder(a.sizeLabel) - getAlisanSizeOrder(b.sizeLabel)
+    );
     const totalQty = sizes.reduce((sum, s) => sum + s.qty, 0);
     return { ...p, sizes, totalQty };
   });

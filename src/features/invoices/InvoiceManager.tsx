@@ -1,8 +1,14 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ModernSelect } from "@/components/ModernSelect";
+import { ToastBanner } from "@/components/ToastBanner";
 import type { InvoiceItem } from "@/db/schema";
-import { ALISAN_SIZE_OPTIONS, isJumboSize } from "@/lib/alisan-sizes";
+import {
+  ALISAN_SIZE_OPTIONS,
+  isJumboSize,
+  toAlisanNumericSize,
+} from "@/lib/alisan-sizes";
 import {
   formatDateID,
   formatRupiah,
@@ -277,6 +283,11 @@ export function InvoiceManager() {
   const [massOfferMode, setMassOfferMode] = useState<"percent" | "flat_price" | "discount_amount">("percent");
   const [massOfferValue, setMassOfferValue] = useState("");
 
+  // Mass Import Text state (format: B1, S (5) @157.000)
+  const [showMassImport, setShowMassImport] = useState(false);
+  const [massImportText, setMassImportText] = useState("");
+  const [massImportWarnings, setMassImportWarnings] = useState<string[]>([]);
+
   // Preview modal
   const [previewInv, setPreviewInv] = useState<InvoiceRecord | null>(null);
   const [showSkuPdf, setShowSkuPdf] = useState(true);
@@ -446,6 +457,184 @@ export function InvoiceManager() {
     setDpStr("");
     setCashbackStr("");
     setShowMassOfferTool(false);
+  }
+
+  function handleApplyMassImport() {
+    setFeedback(null);
+    setMassImportWarnings([]);
+    if (!massImportText.trim()) {
+      setFeedback({
+        type: "err",
+        text: "Tempel daftar item terlebih dahulu.",
+      });
+      return;
+    }
+
+    const DATE_LINE_RE =
+      /^(?:[-*•#>]+\s*)?(?:(?:tgl|tanggal)[:\s]*)?(\d{1,4}[/-]\d{1,2}[/-]\d{1,4})\s*$/i;
+
+    const prodByCode = new Map<string, ProductOption>();
+    const prodBySku = new Map<string, ProductOption>();
+    for (const p of products) {
+      if (p.warehouseCode?.trim()) {
+        prodByCode.set(p.warehouseCode.trim().toUpperCase(), p);
+      }
+      if (p.sku?.trim()) {
+        prodBySku.set(p.sku.trim().toUpperCase(), p);
+      }
+    }
+
+    const warnings: string[] = [];
+    const imported: InvoiceItem[] = [];
+    const lines = massImportText.split(/\r?\n/);
+
+    lines.forEach((raw, idx) => {
+      const line = raw.trim();
+      if (!line || line.startsWith("#") || line.startsWith("//")) return;
+      if (DATE_LINE_RE.test(line)) return;
+
+      let clean = line
+        .replace(/^[-*•#>]\s*/, "")
+        .replace(/^\d+[\.)]\s*/, "")
+        .trim();
+
+      // Extract optional @harga at the end (e.g. @157.000, @157000, @Rp 157.000)
+      let offerPrice: number | undefined;
+      const priceMatch = clean.match(
+        /^(.*?)\s*@\s*(?:rp\.?\s*)?([\d.,]+)\s*$/i
+      );
+      if (priceMatch) {
+        const parsedPrice = parseInt(priceMatch[2].replace(/[^\d]/g, ""), 10);
+        if (!Number.isNaN(parsedPrice) && parsedPrice > 0) {
+          offerPrice = parsedPrice;
+        }
+        clean = priceMatch[1].trim();
+      }
+
+      // Extract qty at the end: (5), [5], or trailing number
+      let qty = 0;
+      let matchedQty = false;
+      const parenQty = clean.match(/^(.*?)\s*[\(\[]\s*(\d+)\s*[\)\]]\s*$/);
+      if (parenQty) {
+        matchedQty = true;
+        qty = parseInt(parenQty[2], 10) || 0;
+        clean = parenQty[1].trim();
+      } else {
+        const altQty = clean.match(
+          /^(.*?)(?:,\s*|\s+[xX:=]\s*|\s+qty\s*|\s+)(\d+)\s*$/i
+        );
+        if (altQty) {
+          matchedQty = true;
+          qty = parseInt(altQty[2], 10) || 0;
+          clean = altQty[1].trim();
+        }
+      }
+
+      let code = "";
+      let rawSize = "";
+      if (matchedQty) {
+        if (clean.includes(",")) {
+          const parts = clean.split(",");
+          code = parts[0].trim();
+          rawSize = parts.slice(1).join(",").trim();
+        } else if (clean.includes("\t")) {
+          const parts = clean.split("\t");
+          code = parts[0].trim();
+          rawSize = parts.slice(1).join(" ").trim();
+        } else if (clean.includes(" - ")) {
+          const parts = clean.split(" - ");
+          code = parts[0].trim();
+          rawSize = parts.slice(1).join(" ").trim();
+        } else if (clean.includes("-")) {
+          const parts = clean.split("-");
+          code = parts[0].trim();
+          rawSize = parts.slice(1).join("-").trim();
+        } else {
+          const halfMatch = clean.match(/^(.*?)\s+(\d{1,2}\s+(?:1\/2|½))$/i);
+          if (halfMatch) {
+            code = halfMatch[1].trim();
+            rawSize = halfMatch[2].trim();
+          } else {
+            const lastSpace = clean.lastIndexOf(" ");
+            if (lastSpace !== -1) {
+              code = clean.slice(0, lastSpace).trim();
+              rawSize = clean.slice(lastSpace + 1).trim();
+            }
+          }
+        }
+      }
+
+      if (!code || !rawSize || qty <= 0) {
+        warnings.push(
+          `Baris ${idx + 1} (${line}): Format tidak valid. Gunakan: B1, S (5) atau B1, S (5) @157.000`
+        );
+        return;
+      }
+
+      const prod =
+        prodByCode.get(code.toUpperCase()) || prodBySku.get(code.toUpperCase());
+      if (!prod) {
+        warnings.push(
+          `Baris ${idx + 1} (${line}): Kode gudang/SKU "${code}" tidak ditemukan di Management Stok`
+        );
+        return;
+      }
+
+      const numericSize = toAlisanNumericSize(rawSize);
+      const sizeOpt = ALISAN_SIZE_OPTIONS.find((o) => o.numeric === numericSize);
+      if (!sizeOpt) {
+        warnings.push(
+          `Baris ${idx + 1} (${line}): Ukuran "${rawSize}" tidak dikenali`
+        );
+        return;
+      }
+
+      const pairedSize = sizeOpt.paired;
+      const normalPrice =
+        isJumboSize(pairedSize) && prod.jumboPrice > 0
+          ? prod.jumboPrice
+          : prod.price;
+
+      const hasOffer = offerPrice !== undefined && offerPrice > 0;
+      const unitPrice = hasOffer ? offerPrice! : normalPrice;
+
+      imported.push({
+        sku: prod.sku || "",
+        name: prod.name,
+        size: pairedSize,
+        qty,
+        uom: prod.uom || "Pcs",
+        price: normalPrice,
+        discountType: hasOffer ? "offer_price" : "percent",
+        offerPrice: hasOffer ? offerPrice : undefined,
+        discPrc: 0,
+        taxPrc: 0,
+        total: Math.round(qty * unitPrice),
+      });
+    });
+
+    if (warnings.length > 0) {
+      setMassImportWarnings(warnings);
+    }
+
+    if (imported.length === 0) {
+      setFeedback({
+        type: "err",
+        text: "Tidak ada item valid yang dapat ditambahkan.",
+      });
+      return;
+    }
+
+    setItems((prev) => {
+      const existingNonEmpty = prev.filter((i) => i.name.trim() !== "");
+      return [...existingNonEmpty, ...imported];
+    });
+    setMassImportText("");
+    setShowMassImport(false);
+    setFeedback({
+      type: "ok",
+      text: `${imported.length} item berhasil ditambahkan ke draft invoice.`,
+    });
   }
 
   function startCreate() {
@@ -689,31 +878,23 @@ export function InvoiceManager() {
 
   return (
     <div className="space-y-6">
-      {/* Header & Mode Switch */}
-      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Management invoice
-          </h1>
-          <p className="text-sm text-slate-500">
-            Buat faktur penjualan, atur diskon penawaran, pantau status pembayaran, dan cetak PDF.
-          </p>
-        </div>
+      {/* Header & Mode Switch (hanya tampil di mode Daftar Invoice) */}
+      {tab === "list" && (
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              Management invoice
+            </h1>
+            <p className="text-sm text-slate-500">
+              Buat faktur penjualan, atur diskon penawaran, pantau status pembayaran, dan cetak PDF.
+            </p>
+          </div>
 
-        <div className="flex items-center gap-2.5">
-          {tab === "form" ? (
-            <button
-              type="button"
-              onClick={() => setTab("list")}
-              className="min-h-[44px] px-4 rounded-lg text-sm font-semibold border border-slate-200/90 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300 active:scale-[0.98] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-            >
-              Daftar invoice ({invoices.length})
-            </button>
-          ) : (
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={startCreate}
-              className="min-h-[44px] px-4 rounded-lg text-sm font-semibold bg-[#2a2b2d] hover:bg-[#162C48] text-white active:scale-[0.98] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] inline-flex items-center gap-2"
+              className="min-h-[44px] px-4 rounded-lg text-sm font-semibold bg-[#18181B] hover:bg-black text-white active:scale-[0.98] transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] inline-flex items-center gap-2 cursor-pointer"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -730,30 +911,11 @@ export function InvoiceManager() {
               </svg>
               <span>Buat invoice</span>
             </button>
-          )}
-        </div>
-      </div>
-
-      {feedback && (
-        <div
-          role="status"
-          className={`rounded-xl px-4 py-3 text-sm border flex items-center justify-between gap-3 ${
-            feedback.type === "ok"
-              ? "bg-emerald-50 border-emerald-200/90 text-emerald-900"
-              : "bg-rose-50 border-rose-200/90 text-rose-900"
-          }`}
-        >
-          <span className="font-medium">{feedback.text}</span>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            aria-label="Tutup notifikasi"
-            className="text-xs font-semibold opacity-70 hover:opacity-100 px-1.5 py-0.5 rounded"
-          >
-            Tutup
-          </button>
+          </div>
         </div>
       )}
+
+      <ToastBanner feedback={feedback} onClose={() => setFeedback(null)} />
 
       {tab === "list" ? (
         <div className="space-y-4">
@@ -942,53 +1104,129 @@ export function InvoiceManager() {
                             )}
                           </td>
                           <td className="py-3.5 px-3">
-                            <select
+                            <ModernSelect
                               value={inv.status}
-                              onChange={(e) =>
+                              onChange={(val) =>
                                 handleQuickStatus(
                                   inv.id,
-                                  e.target.value as InvoiceRecord["status"]
+                                  val as InvoiceRecord["status"]
                                 )
                               }
-                              aria-label={`Ubah status ${inv.invoiceNo}`}
-                              className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg border transition-colors ${STATUS_BADGE[inv.status]}`}
-                            >
-                              {INVOICE_STATUSES.map((s) => (
-                                <option key={s} value={s}>
-                                  {s}
-                                </option>
-                              ))}
-                            </select>
+                              options={INVOICE_STATUSES.map((s) => ({
+                                value: s,
+                                label: s,
+                              }))}
+                              ariaLabel={`Ubah status ${inv.invoiceNo}`}
+                              triggerClassName={`min-h-[34px] text-xs font-semibold px-2.5 py-1 rounded-lg border ${STATUS_BADGE[inv.status]}`}
+                              className="w-36"
+                            />
                           </td>
                           <td className="py-3.5 pl-3 pr-5">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <div className="flex items-center justify-end gap-1">
                               <button
                                 type="button"
                                 onClick={() => setPreviewInv(inv)}
-                                className="min-h-[36px] px-2.5 rounded-lg border border-slate-200/90 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 active:scale-[0.98] transition-all duration-200"
+                                aria-label={`Preview PDF ${inv.invoiceNo}`}
+                                title="Preview & Cetak PDF"
+                                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 cursor-pointer transition-colors"
                               >
-                                PDF
+                                <svg
+                                  className="w-4 h-4"
+                                  viewBox="0 0 20 20"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.7"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    d="M6 2.5h5.5L15.5 6.5v11A1.5 1.5 0 0 1 14 19H6a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 6 2.5z"
+                                    strokeLinejoin="round"
+                                  />
+                                  <path
+                                    d="M11.5 2.5v4h4M7.5 11h5M7.5 14h3.5"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => copyWhatsAppSummary(inv)}
-                                className="min-h-[36px] px-2.5 rounded-lg border border-slate-200/90 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 active:scale-[0.98] transition-all duration-200"
+                                aria-label={`Salin WhatsApp ${inv.invoiceNo}`}
+                                title="Salin Ringkasan WhatsApp"
+                                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-zinc-600 hover:text-emerald-700 hover:bg-emerald-50 cursor-pointer transition-colors"
                               >
-                                Salin WA
+                                <svg
+                                  className="w-4 h-4"
+                                  viewBox="0 0 20 20"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.7"
+                                  aria-hidden="true"
+                                >
+                                  <rect
+                                    x="7"
+                                    y="7"
+                                    width="9.5"
+                                    height="10.5"
+                                    rx="1.5"
+                                    strokeLinejoin="round"
+                                  />
+                                  <path
+                                    d="M13 7V4.5A1.5 1.5 0 0 0 11.5 3H5A1.5 1.5 0 0 0 3.5 4.5v8A1.5 1.5 0 0 0 5 14h2"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => startEdit(inv)}
-                                className="min-h-[36px] px-2.5 rounded-lg border border-[#2a2b2d]/25 bg-[#2a2b2d]/5 text-xs font-semibold text-[#2a2b2d] hover:bg-[#2a2b2d]/10 active:scale-[0.98] transition-all duration-200"
+                                aria-label={`Edit ${inv.invoiceNo}`}
+                                title="Edit Invoice"
+                                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-zinc-700 hover:text-black hover:bg-zinc-100 cursor-pointer transition-colors"
                               >
-                                Edit
+                                <svg
+                                  className="w-4 h-4"
+                                  viewBox="0 0 20 20"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.7"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    d="M11 4H4.5A1.5 1.5 0 0 0 3 5.5v10A1.5 1.5 0 0 0 4.5 17h10a1.5 1.5 0 0 0 1.5-1.5V9"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                  <path
+                                    d="M14.7 3.3a1.5 1.5 0 0 1 2.1 2.1L10 12.2l-2.8.7.7-2.8 6.8-6.8z"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleDelete(inv)}
-                                className="min-h-[36px] px-2.5 rounded-lg border border-rose-200/90 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 active:scale-[0.98] transition-all duration-200"
+                                aria-label={`Hapus ${inv.invoiceNo}`}
+                                title="Hapus Invoice"
+                                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-rose-600 hover:text-rose-700 hover:bg-rose-50 cursor-pointer transition-colors"
                               >
-                                Hapus
+                                <svg
+                                  className="w-4 h-4"
+                                  viewBox="0 0 20 20"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.7"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    d="M4 6h12M8 6V4.5A1.5 1.5 0 0 1 9.5 3h1A1.5 1.5 0 0 1 12 4.5V6m2.5 0-.7 9.6A1.5 1.5 0 0 1 12.3 17H7.7a1.5 1.5 0 0 1-1.5-1.4L5.5 6"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
                               </button>
                             </div>
                           </td>
@@ -1017,23 +1255,23 @@ export function InvoiceManager() {
                             {formatDateID(inv.date)}
                           </div>
                         </div>
-                        <select
+                        <ModernSelect
                           value={inv.status}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             handleQuickStatus(
                               inv.id,
-                              e.target.value as InvoiceRecord["status"]
+                              val as InvoiceRecord["status"]
                             )
                           }
-                          aria-label={`Ubah status ${inv.invoiceNo}`}
-                          className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg border shrink-0 ${STATUS_BADGE[inv.status]}`}
-                        >
-                          {INVOICE_STATUSES.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
+                          options={INVOICE_STATUSES.map((s) => ({
+                            value: s,
+                            label: s,
+                          }))}
+                          ariaLabel={`Ubah status ${inv.invoiceNo}`}
+                          triggerClassName={`min-h-[36px] text-xs font-semibold px-2.5 py-1.5 rounded-lg border ${STATUS_BADGE[inv.status]}`}
+                          menuAlign="right"
+                          className="shrink-0"
+                        />
                       </div>
 
                       <div className="rounded-lg bg-slate-50/90 border border-slate-100 px-3 py-2.5 space-y-1">
@@ -1092,24 +1330,40 @@ export function InvoiceManager() {
         </div>
       ) : (
         /* Form Buat / Edit Invoice */
-        <div className="bg-white border border-gray-200 rounded-xl p-4 sm:p-6 space-y-6">
-          <div className="flex items-center justify-between border-b border-gray-200 pb-4">
-            <div>
-              <h2 className="text-lg font-bold text-gray-900">
-                {editingId ? `Edit Invoice ${editingNo}` : "Buat Invoice Baru"}
-              </h2>
-              <p className="text-xs text-gray-500">
-                Faktur mandiri untuk penawaran dan penjualan resmi kemeja Alisan.
-              </p>
-            </div>
+        <div className="space-y-5">
+          <div className="flex items-start gap-3">
             <button
               type="button"
               onClick={() => setTab("list")}
-              className="min-h-[44px] px-3 text-sm font-medium text-gray-600 hover:text-gray-900"
+              aria-label="Kembali ke Daftar Invoice"
+              className="w-10 h-10 mt-0.5 rounded-lg inline-flex items-center justify-center text-zinc-700 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors cursor-pointer shrink-0"
             >
-              ← Kembali
+              <svg
+                className="w-5 h-5"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                aria-hidden="true"
+              >
+                <path
+                  d="M15.5 10h-11m0 0l4.5 4.5M4.5 10L9 5.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </button>
+            <div>
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-950">
+                {editingId ? `Edit Invoice ${editingNo}` : "Buat Invoice Baru"}
+              </h1>
+              <p className="text-sm text-zinc-500 mt-0.5">
+                Faktur mandiri untuk penawaran dan penjualan resmi kemeja Alisan
+              </p>
+            </div>
           </div>
+
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 sm:p-6 space-y-6">
 
           {/* Info Pelanggan */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
@@ -1154,19 +1408,12 @@ export function InvoiceManager() {
               <label className="block text-xs font-semibold uppercase text-gray-600 mb-1.5">
                 Status
               </label>
-              <select
+              <ModernSelect
                 value={status}
-                onChange={(e) =>
-                  setStatus(e.target.value as InvoiceRecord["status"])
-                }
-                className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-              >
-                {INVOICE_STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setStatus(val as InvoiceRecord["status"])}
+                options={INVOICE_STATUSES.map((s) => ({ value: s, label: s }))}
+                ariaLabel="Status invoice"
+              />
             </div>
             <div className="sm:col-span-2 lg:col-span-5">
               <label className="block text-xs font-semibold uppercase text-gray-600 mb-1.5">
@@ -1197,11 +1444,22 @@ export function InvoiceManager() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMassImport((prev) => !prev)}
+                  className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                    showMassImport
+                      ? "bg-[#18181B] text-white border-[#18181B]"
+                      : "bg-white text-zinc-800 border-zinc-300 hover:bg-zinc-50"
+                  }`}
+                >
+                  {showMassImport ? "Tutup Import Massal" : "Import Massal (Teks)"}
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowMassOfferTool((prev) => !prev)}
-                  className={`min-h-[40px] px-3.5 rounded-lg text-xs font-bold border transition-colors flex items-center gap-1.5 ${
+                  className={`min-h-[40px] px-3.5 rounded-lg text-xs font-bold border cursor-pointer transition-colors flex items-center gap-1.5 ${
                     showMassOfferTool
                       ? "bg-amber-600 text-white border-amber-600"
                       : "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
@@ -1212,12 +1470,50 @@ export function InvoiceManager() {
                 <button
                   type="button"
                   onClick={() => setItems((prev) => [...prev, emptyItem()])}
-                  className="min-h-[40px] px-3.5 rounded-lg border border-[#2A2B2D] text-xs font-semibold text-[#2A2B2D] hover:bg-[#2A2B2D]/5 flex items-center gap-1"
+                  className="min-h-[40px] px-3.5 rounded-lg border border-[#2A2B2D] text-xs font-semibold text-[#2A2B2D] hover:bg-[#2A2B2D]/5 cursor-pointer flex items-center gap-1"
                 >
                   <span>+</span> Tambah Baris
                 </button>
               </div>
             </div>
+
+            {/* Panel Import Massal Teks ke Item Invoice */}
+            {showMassImport && (
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-zinc-800 mb-1">
+                    Import Item Massal (Format: [Kode Gudang], [Ukuran] ([Qty]) [@Harga Penawaran])
+                  </label>
+                  <p className="text-xs text-zinc-600 mb-2">
+                    Tambahkan <code>@harga</code> di akhir baris untuk harga penawaran khusus. Jika tanpa <code>@harga</code>, otomatis memakai harga jual Standar (13½–16) atau Jumbo (16½–17½) dari Management Stok.
+                  </p>
+                  <textarea
+                    rows={5}
+                    value={massImportText}
+                    onChange={(e) => setMassImportText(e.target.value)}
+                    placeholder={`B1, S (5) @157.000\nPUTIH, XL (2)\nC6, 15½ (3) @160.000`}
+                    className="w-full rounded-lg border border-zinc-300 p-3 text-sm font-mono bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                  />
+                </div>
+                {massImportWarnings.length > 0 && (
+                  <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">
+                    <p className="font-semibold">Sebagian baris tidak masuk:</p>
+                    {massImportWarnings.map((w, i) => (
+                      <p key={i}>{w}</p>
+                    ))}
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleApplyMassImport}
+                    className="min-h-[44px] px-4 rounded-lg bg-[#18181B] hover:bg-black text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    Masukkan ke Item Invoice
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Panel Sesuaikan Harga Penawaran Massal (Terapkan ke Semua List Draft) */}
             {showMassOfferTool && (
@@ -1400,15 +1696,17 @@ export function InvoiceManager() {
                             }
                             className="w-16 min-h-[44px] rounded-lg border border-gray-300 px-2 text-sm bg-white tabular-nums text-center font-bold"
                           />
-                          <select
+                          <ModernSelect
                             value={item.uom}
-                            onChange={(e) => updateItem(idx, { uom: e.target.value })}
-                            className="flex-1 min-h-[44px] rounded-lg border border-gray-300 px-2 text-xs bg-white"
-                          >
-                            <option value="Pcs">Pcs</option>
-                            <option value="Lusin">Lusin</option>
-                            <option value="Kodi">Kodi</option>
-                          </select>
+                            onChange={(val) => updateItem(idx, { uom: val })}
+                            options={[
+                              { value: "Pcs", label: "Pcs" },
+                              { value: "Lusin", label: "Lusin" },
+                              { value: "Kodi", label: "Kodi" },
+                            ]}
+                            ariaLabel="Satuan item"
+                            className="flex-1"
+                          />
                         </div>
                       </div>
 
@@ -1788,7 +2086,7 @@ export function InvoiceManager() {
               type="button"
               disabled={saving}
               onClick={handleSaveInvoice}
-              className="min-h-[44px] px-6 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] disabled:opacity-60 text-white text-sm font-semibold shadow-sm"
+              className="min-h-[44px] px-6 rounded-lg bg-[#18181B] hover:bg-black disabled:opacity-60 text-white text-sm font-semibold shadow-sm cursor-pointer"
             >
               {saving
                 ? "Menyimpan..."
@@ -1797,6 +2095,7 @@ export function InvoiceManager() {
                   : "Simpan Invoice"}
             </button>
           </div>
+        </div>
         </div>
       )}
 

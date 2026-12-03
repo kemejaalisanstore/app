@@ -1,9 +1,45 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { getSizesByMode, type SizeFormatMode } from "@/lib/alisan-sizes";
+import { ModernSelect } from "@/components/ModernSelect";
+import { ToastBanner } from "@/components/ToastBanner";
+import { ALISAN_NUMERIC_SIZES, toAlisanNumericSize } from "@/lib/alisan-sizes";
 import { formatDateID, formatRupiah } from "@/lib/format";
 import { parseOutgoingStockText, type ParsedImportRow } from "./import-parser";
+
+const SLEEVE_OPTIONS = [
+  { value: "Lengan Panjang", label: "Lengan Panjang" },
+  { value: "Lengan Pendek", label: "Lengan Pendek" },
+  { value: "Lainnya", label: "Lainnya" },
+];
+
+const FIT_OPTIONS = [
+  { value: "Reguler", label: "Reguler" },
+  { value: "Slim Fit", label: "Slim Fit" },
+  { value: "Lainnya", label: "Lainnya" },
+];
+
+const STATUS_FILTER_OPTIONS = [
+  { value: "all", label: "Semua Status" },
+  { value: "in_stock", label: "Tersedia" },
+  { value: "low_stock", label: "Stok Menipis" },
+  { value: "out_of_stock", label: "Habis" },
+];
+
+function formatAlisanSizeDisplay(label: string): string {
+  return label.split("/")[0].trim();
+}
+
+// Sizes XXS (13½), XS (14), 2XL (16½), 3XL (17), 4XL (17½) are hidden in catalog chips when qty === 0.
+const HIDE_WHEN_EMPTY_SIZES = new Set(["13½", "14", "16½", "17", "17½"]);
+
+function getVisibleCatalogSizes(sizes: SizeStock[]): SizeStock[] {
+  return sizes.filter((s) => {
+    if (s.qty > 0) return true;
+    const numeric = toAlisanNumericSize(s.sizeLabel);
+    return !HIDE_WHEN_EMPTY_SIZES.has(numeric);
+  });
+}
 
 interface SizeStock {
   id: number;
@@ -63,7 +99,6 @@ interface NewProductDraft {
   jumboPrice: number;
   jumboPurchasePrice: number;
   minStock: number;
-  sizeMode: SizeFormatMode;
   initialQtys: Record<string, number>;
 }
 
@@ -81,7 +116,6 @@ function createEmptyDraft(): NewProductDraft {
     jumboPrice: 0,
     jumboPurchasePrice: 0,
     minStock: 5,
-    sizeMode: "paired",
     initialQtys: {},
   };
 }
@@ -93,8 +127,12 @@ export function StockManager() {
   const [products, setProducts] = useState<ProductWithStock[]>([]);
   const [mutations, setMutations] = useState<MutationRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "in_stock" | "low_stock" | "out_of_stock"
+  >("all");
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
     text: string;
@@ -134,13 +172,18 @@ export function StockManager() {
 
   async function fetchStock() {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetch("/api/stock");
       if (res.ok) {
         const d = await res.json();
         setProducts(d.data || []);
         setMutations(d.mutations || []);
+      } else {
+        setLoadError("Gagal memuat data stok dari server.");
       }
+    } catch {
+      setLoadError("Koneksi terputus saat memuat data stok.");
     } finally {
       setLoading(false);
     }
@@ -149,12 +192,19 @@ export function StockManager() {
   useEffect(() => {
     let active = true;
     fetch("/api/stock")
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (!res.ok) throw new Error("Gagal memuat data stok.");
+        return res.json();
+      })
       .then((d) => {
         if (active && d) {
           setProducts(d.data || []);
           setMutations(d.mutations || []);
+          setLoadError(null);
         }
+      })
+      .catch(() => {
+        if (active) setLoadError("Gagal memuat data stok dari server.");
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -166,14 +216,24 @@ export function StockManager() {
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.sku.toLowerCase().includes(q) ||
-        p.warehouseCode.toLowerCase().includes(q)
-    );
-  }, [products, search]);
+    return products.filter((p) => {
+      if (q) {
+        const matchQuery =
+          p.name.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          p.warehouseCode.toLowerCase().includes(q) ||
+          p.sleeveType.toLowerCase().includes(q) ||
+          p.fitType.toLowerCase().includes(q);
+        if (!matchQuery) return false;
+      }
+
+      if (statusFilter === "out_of_stock") return p.totalQty === 0;
+      if (statusFilter === "low_stock")
+        return p.totalQty > 0 && p.totalQty <= p.minStock;
+      if (statusFilter === "in_stock") return p.totalQty > p.minStock;
+      return true;
+    });
+  }, [products, search, statusFilter]);
 
   function startCreatePage() {
     setNewProducts([createEmptyDraft()]);
@@ -215,7 +275,6 @@ export function StockManager() {
       newDraft.purchasePrice = last.purchasePrice;
       newDraft.jumboPrice = last.jumboPrice;
       newDraft.jumboPurchasePrice = last.jumboPurchasePrice;
-      newDraft.sizeMode = last.sizeMode;
       newDraft.minStock = last.minStock;
     }
     setNewProducts((prev) => [...prev, newDraft]);
@@ -243,8 +302,7 @@ export function StockManager() {
     setFeedback(null);
     try {
       const payloadProducts = newProducts.map((p) => {
-        const sizeLabels = getSizesByMode(p.sizeMode);
-        const sizesPayload = sizeLabels.map((label) => ({
+        const sizesPayload = ALISAN_NUMERIC_SIZES.map((label) => ({
           sizeLabel: label,
           qty: Math.max(0, Number(p.initialQtys[label]) || 0),
         }));
@@ -354,7 +412,7 @@ export function StockManager() {
         const next = { ...row, ...patch };
         if (patch.productId !== undefined && patch.productId !== row.productId) {
           const prod = products.find((p) => p.id === patch.productId);
-          next.sizeLabel = prod?.sizes[0]?.sizeLabel || getSizesByMode("paired")[0];
+          next.sizeLabel = prod?.sizes[0]?.sizeLabel || ALISAN_NUMERIC_SIZES[0];
         }
         return next;
       })
@@ -546,31 +604,41 @@ export function StockManager() {
 
   return (
     <div className="space-y-6">
-      {/* Header Utama */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-gray-900">
-            Management Stok Kemeja Alisan
-          </h1>
-          <p className="text-sm text-gray-600 mt-0.5">
-            Kelola SKU, stok per ukuran (14 s/d 17½ atau XS s/d 4XL), mass update, dan opname.
-          </p>
-        </div>
+      {/* Header Utama (hanya tampil saat bukan di halaman Create/Edit) */}
+      {tab !== "create" && tab !== "edit" && (
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-950">
+              Management Stok
+            </h1>
+            <p className="text-sm text-zinc-500 mt-0.5">
+              Kelola katalog kemeja Alisan, stok per ukuran (13½ s/d 17½), mass update, dan opname.
+            </p>
+          </div>
 
-        {tab !== "create" && tab !== "edit" && (
           <button
             type="button"
             onClick={startCreatePage}
-            className="min-h-[44px] px-4 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] text-white text-sm font-semibold self-start sm:self-auto flex items-center gap-1.5"
+            className="min-h-[44px] px-4 rounded-lg bg-[#18181B] hover:bg-black active:scale-[0.99] text-white text-sm font-semibold self-start sm:self-auto inline-flex items-center gap-2 cursor-pointer transition-colors"
           >
-            <span>+</span> Tambah Produk Baru
+            <svg
+              className="w-4 h-4"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              aria-hidden="true"
+            >
+              <path d="M10 4v12M4 10h12" strokeLinecap="round" />
+            </svg>
+            <span>Tambah Produk</span>
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Sub-Navigation Tabs (hanya tampil saat bukan di halaman Create/Edit) */}
       {tab !== "create" && tab !== "edit" && (
-        <div className="flex flex-wrap gap-2 border-b border-gray-200 pb-3">
+        <div className="flex flex-wrap gap-2 border-b border-zinc-200 pb-3">
           {[
             { id: "catalog", label: "Daftar Stok" },
             { id: "reduce", label: "Kurangi Stok (Massal)" },
@@ -586,10 +654,10 @@ export function StockManager() {
                 setParsedImport(null);
                 setTab(t.id as typeof tab);
               }}
-              className={`min-h-[40px] px-3.5 rounded-lg text-xs sm:text-sm font-semibold border transition-colors ${
+              className={`min-h-[44px] sm:min-h-[40px] px-3.5 rounded-lg text-xs sm:text-sm font-semibold border cursor-pointer transition-colors ${
                 tab === t.id
-                  ? "bg-[#2A2B2D] text-white border-[#2A2B2D]"
-                  : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                  ? "bg-[#18181B] text-white border-[#18181B]"
+                  : "bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-50 hover:border-zinc-300"
               }`}
             >
               {t.label}
@@ -598,64 +666,50 @@ export function StockManager() {
         </div>
       )}
 
-      {feedback && (
-        <div
-          role="status"
-          className={`rounded-lg px-4 py-3 text-sm border ${
-            feedback.type === "ok"
-              ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-              : "bg-rose-50 border-rose-200 text-rose-800"
-          }`}
-        >
-          {feedback.text}
-        </div>
-      )}
+      <ToastBanner feedback={feedback} onClose={() => setFeedback(null)} />
 
       {/* ============================================================== */}
-      {/* HALAMAN TAMBAH PRODUK BARU (MULTI-PRODUK, NON-POPUP) */}
+      {/* HALAMAN TAMBAH PRODUK BARU (MULTI-PRODUK, SIMPLE CLEAN LAYOUT) */}
       {/* ============================================================== */}
       {tab === "create" && (
-        <div className="space-y-6">
-          {/* Bar Navigasi Kembali */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-gray-200 rounded-xl p-4">
+        <div className="space-y-5">
+          {/* Simple Header ala referensi: tombol panah kiri + judul + subjudul */}
+          <div className="flex items-start gap-3">
+            <button
+              type="button"
+              onClick={() => setTab("catalog")}
+              aria-label="Kembali ke Management Stok"
+              className="w-10 h-10 mt-0.5 rounded-lg inline-flex items-center justify-center text-zinc-700 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors cursor-pointer shrink-0"
+            >
+              <svg
+                className="w-5 h-5"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                aria-hidden="true"
+              >
+                <path
+                  d="M15.5 10h-11m0 0l4.5 4.5M4.5 10L9 5.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
             <div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setTab("catalog")}
-                  className="min-h-[38px] px-3 rounded-lg border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 flex items-center gap-1"
-                >
-                  ← Kembali ke Stok
-                </button>
-                <h2 className="text-lg font-bold text-gray-900">
-                  Tambah Produk Baru
-                </h2>
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
-                Anda dapat menambahkan beberapa produk kemeja Alisan sekaligus dalam satu formulir.
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-950">
+                Tambah Produk Baru
+              </h1>
+              <p className="text-sm text-zinc-500 mt-0.5">
+                Tambahkan produk kemeja Alisan baru ke inventaris stok Anda
               </p>
             </div>
-
-            <div className="text-xs font-medium text-gray-600 bg-gray-50 px-3 py-1.5 rounded-lg border border-gray-200">
-              Total Draft: <strong className="text-[#2A2B2D]">{newProducts.length} Produk</strong>
-            </div>
-          </div>
-
-          {/* Tips Info Kode Gudang */}
-          <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 text-xs text-blue-900 space-y-1">
-            <p className="font-semibold flex items-center gap-1.5">
-              <span>💡</span> Tips Pengisian Produk & Kode Gudang:
-            </p>
-            <p className="text-blue-800 leading-relaxed">
-              <strong>Kode Gudang</strong> (misal: <code>B1</code>, <code>PUTIH</code>, <code>C6</code>) adalah kode ringkas internal untuk mempermudah catatan barang keluar/masuk dan hutang supplier. Kode ini <strong>tidak akan dicetak pada invoice pembeli</strong>.
-            </p>
           </div>
 
           {/* Daftar Form Produk */}
-          <div className="space-y-6">
+          <div className="space-y-5">
             {newProducts.map((draft, idx) => {
-              const sizesList = getSizesByMode(draft.sizeMode);
-              const totalStockForDraft = sizesList.reduce(
+              const totalStockForDraft = ALISAN_NUMERIC_SIZES.reduce(
                 (sum, label) => sum + (Number(draft.initialQtys[label]) || 0),
                 0
               );
@@ -663,598 +717,497 @@ export function StockManager() {
               return (
                 <div
                   key={draft.tempId}
-                  className="bg-white border border-gray-200 rounded-2xl shadow-sm overflow-hidden"
+                  className="bg-white border border-zinc-200 rounded-xl p-5 sm:p-6 space-y-5"
                 >
-                  {/* Card Header Produk */}
-                  <div className="bg-gray-50/90 border-b border-gray-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <span className="inline-flex items-center justify-center px-2.5 py-1 rounded-md text-xs font-bold tracking-wide uppercase bg-[#2A2B2D] text-white">
+                  {newProducts.length > 1 && (
+                    <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
+                      <span className="text-xs font-bold uppercase tracking-wider text-zinc-500">
                         Produk #{idx + 1}
                       </span>
-                      <div>
-                        <h3 className="font-bold text-gray-900 text-sm sm:text-base">
-                          {draft.name || "Draft Kemeja Baru"}
-                        </h3>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 mt-0.5">
-                          {draft.warehouseCode && (
-                            <span className="font-mono font-semibold text-gray-700">
-                              Kode Gudang: {draft.warehouseCode}
-                            </span>
-                          )}
-                          <span>·</span>
-                          <span>{draft.sleeveType}</span>
-                          <span>·</span>
-                          <span>{draft.fitType}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {newProducts.length > 1 && (
                       <button
                         type="button"
                         onClick={() => removeDraft(idx)}
-                        className="min-h-[36px] px-3 rounded-lg border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50 flex items-center gap-1"
-                        title="Hapus form produk ini"
+                        className="min-h-[36px] px-3 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 cursor-pointer"
                       >
-                        ✕ Hapus Produk Ini
+                        Hapus Produk Ini
                       </button>
-                    )}
+                    </div>
+                  )}
+
+                  {/* Row 1: Nama Produk (Full Width) */}
+                  <div>
+                    <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                      Nama Produk &amp; Warna <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.name}
+                      onChange={(e) =>
+                        updateDraft(idx, { name: e.target.value })
+                      }
+                      placeholder="Contoh: Kemeja Alisan Polos Lengan Panjang Putih"
+                      required
+                      className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm text-zinc-900 placeholder:text-zinc-400 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                    />
                   </div>
 
-                  {/* Card Content Produk */}
-                  <div className="p-5 sm:p-6 space-y-6">
-                    {/* SEKSI 1: IDENTITAS PRODUK */}
+                  {/* Row 2: Kode Gudang & SKU */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <div className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-2">
-                        <span className="w-2 h-2 rounded-full bg-[#2A2B2D]" />
-                        Informasi Utama Kemeja
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Kode Gudang
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.warehouseCode}
-                            onChange={(e) =>
-                              updateDraft(idx, { warehouseCode: e.target.value })
-                            }
-                            placeholder="Contoh: B1, PUTIH, C6"
-                            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm font-mono bg-white focus:border-[#2A2B2D] focus:ring-1 focus:ring-[#2A2B2D]"
-                          />
-                          <p className="text-[11px] text-gray-500 mt-1">
-                            Kode cepat keluar/masuk stok.
-                          </p>
-                        </div>
-
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Nama Produk & Warna <span className="text-rose-600">*</span>
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.name}
-                            onChange={(e) =>
-                              updateDraft(idx, { name: e.target.value })
-                            }
-                            placeholder="Contoh: Alisan Polos Putih Reguler"
-                            required
-                            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm bg-white focus:border-[#2A2B2D] focus:ring-1 focus:ring-[#2A2B2D]"
-                          />
-                          <p className="text-[11px] text-gray-500 mt-1">
-                            Nama resmi produk kemeja yang akan tampil di katalog & invoice.
-                          </p>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Kode SKU
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.sku}
-                            onChange={(e) =>
-                              updateDraft(idx, { sku: e.target.value })
-                            }
-                            placeholder="Contoh: AL-PLP-PT"
-                            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm font-mono bg-white"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Model Lengan
-                          </label>
-                          <select
-                            value={draft.sleeveType}
-                            onChange={(e) =>
-                              updateDraft(idx, { sleeveType: e.target.value })
-                            }
-                            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                          >
-                            <option value="Lengan Panjang">Lengan Panjang</option>
-                            <option value="Lengan Pendek">Lengan Pendek</option>
-                            <option value="Lainnya">Lainnya</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Bentuk / Fit
-                          </label>
-                          <select
-                            value={draft.fitType}
-                            onChange={(e) =>
-                              updateDraft(idx, { fitType: e.target.value })
-                            }
-                            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                          >
-                            <option value="Reguler">Reguler</option>
-                            <option value="Slim Fit">Slim Fit</option>
-                            <option value="Lainnya">Lainnya</option>
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-700 mb-1">
-                            Batas Peringatan Stok
-                          </label>
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="number"
-                              min={0}
-                              value={draft.minStock}
-                              onChange={(e) =>
-                                updateDraft(idx, {
-                                  minStock: Math.max(0, Number(e.target.value) || 0),
-                                })
-                              }
-                              className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
-                            />
-                            <span className="text-xs text-gray-500 font-medium">Pcs</span>
-                          </div>
-                        </div>
-                      </div>
+                      <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                        Kode Gudang
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.warehouseCode}
+                        onChange={(e) =>
+                          updateDraft(idx, { warehouseCode: e.target.value })
+                        }
+                        placeholder="Contoh: B1, PUTIH, C6"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm font-mono text-zinc-900 placeholder:text-zinc-400 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                      />
                     </div>
 
-                    {/* SEKSI 2: STRUKTUR HARGA (DIKELOMPOKKAN BY HARGA BELI & HARGA JUAL) */}
-                    <div className="pt-2 border-t border-gray-100">
-                      <div className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-2">
-                        <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                        Struktur Harga Kemeja
-                      </div>
+                    <div>
+                      <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                        SKU
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.sku}
+                        onChange={(e) =>
+                          updateDraft(idx, { sku: e.target.value })
+                        }
+                        placeholder="Contoh: B1-REGLS"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm font-mono text-zinc-900 placeholder:text-zinc-400 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                      />
+                    </div>
+                  </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        {/* Box 1: HARGA BELI */}
-                        <div className="rounded-xl border border-blue-200/80 bg-blue-50/30 p-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <span className="text-xs font-bold text-[#2A2B2D] block">
-                                Harga Beli
-                              </span>
-                              <span className="text-[11px] text-gray-500">
-                                Biaya beli dari supplier
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                updateDraft(idx, {
-                                  jumboPurchasePrice: draft.purchasePrice,
-                                });
-                              }}
-                              className="text-xs font-semibold text-[#2A2B2D] hover:underline"
-                            >
-                              Samakan Jumbo
-                            </button>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-3 pt-1">
-                            <div>
-                              <label className="block text-xs font-medium text-gray-700 mb-1">
-                                Ukuran Standard
-                              </label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-2.5 text-xs text-gray-400 font-medium">
-                                  Rp
-                                </span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  value={draft.purchasePrice || ""}
-                                  onChange={(e) =>
-                                    updateDraft(idx, {
-                                      purchasePrice: Number(e.target.value) || 0,
-                                    })
-                                  }
-                                  placeholder="0"
-                                  className="w-full min-h-[44px] rounded-lg border border-gray-300 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-[#2A2B2D]"
-                                />
-                              </div>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-medium text-gray-700 mb-1">
-                                Ukuran Jumbo
-                              </label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-2.5 text-xs text-gray-400 font-medium">
-                                  Rp
-                                </span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  value={draft.jumboPurchasePrice || ""}
-                                  onChange={(e) =>
-                                    updateDraft(idx, {
-                                      jumboPurchasePrice: Number(e.target.value) || 0,
-                                    })
-                                  }
-                                  placeholder="0"
-                                  className="w-full min-h-[44px] rounded-lg border border-gray-300 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-[#2A2B2D]"
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Box 2: HARGA JUAL */}
-                        <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-4 space-y-3">
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <span className="text-xs font-bold text-emerald-900 block">
-                                Harga Jual
-                              </span>
-                              <span className="text-[11px] text-gray-500">
-                                Harga penjualan ke customer
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                updateDraft(idx, {
-                                  jumboPrice: draft.price,
-                                });
-                              }}
-                              className="text-xs font-semibold text-emerald-800 hover:underline"
-                            >
-                              Samakan Jumbo
-                            </button>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-3 pt-1">
-                            <div>
-                              <label className="block text-xs font-medium text-gray-700 mb-1">
-                                Ukuran Standard
-                              </label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-2.5 text-xs text-gray-400 font-medium">
-                                  Rp
-                                </span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  value={draft.price || ""}
-                                  onChange={(e) =>
-                                    updateDraft(idx, {
-                                      price: Number(e.target.value) || 0,
-                                    })
-                                  }
-                                  placeholder="0"
-                                  className="w-full min-h-[44px] rounded-lg border border-gray-300 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-emerald-600"
-                                />
-                              </div>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-medium text-gray-700 mb-1">
-                                Ukuran Jumbo
-                              </label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-2.5 text-xs text-gray-400 font-medium">
-                                  Rp
-                                </span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  value={draft.jumboPrice || ""}
-                                  onChange={(e) =>
-                                    updateDraft(idx, {
-                                      jumboPrice: Number(e.target.value) || 0,
-                                    })
-                                  }
-                                  placeholder="0"
-                                  className="w-full min-h-[44px] rounded-lg border border-gray-300 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-emerald-600"
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
+                  {/* Row 3: Model Lengan, Bentuk/Fit, Batas Stok Menipis */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                        Model Lengan
+                      </label>
+                      <ModernSelect
+                        value={draft.sleeveType}
+                        onChange={(val) => updateDraft(idx, { sleeveType: val })}
+                        options={SLEEVE_OPTIONS}
+                        ariaLabel="Model Lengan"
+                      />
                     </div>
 
-                    {/* SEKSI 3: STOK AWAL PER UKURAN */}
-                    <div className="pt-2 border-t border-gray-100 space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-blue-600" />
-                          <span className="text-xs font-bold uppercase tracking-wider text-gray-700">
-                            Stok Awal per Ukuran
-                          </span>
-                        </div>
+                    <div>
+                      <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                        Bentuk / Fit
+                      </label>
+                      <ModernSelect
+                        value={draft.fitType}
+                        onChange={(val) => updateDraft(idx, { fitType: val })}
+                        options={FIT_OPTIONS}
+                        ariaLabel="Bentuk / Fit"
+                      />
+                    </div>
 
-                        <div className="flex items-center gap-2">
-                          <label className="text-xs text-gray-500 font-medium">
-                            Format Ukuran:
-                          </label>
-                          <select
-                            value={draft.sizeMode}
-                            onChange={(e) =>
-                              updateDraft(idx, {
-                                sizeMode: e.target.value as SizeFormatMode,
-                              })
-                            }
-                            className="min-h-[36px] rounded-lg border border-gray-300 px-2.5 text-xs font-medium bg-white"
-                          >
-                            <option value="paired">
-                              Gabungan (14 / XS s/d 17½ / 4XL)
-                            </option>
-                            <option value="numeric">
-                              Angka Alisan (14, 14½ ... 17½)
-                            </option>
-                            <option value="letter">
-                              Huruf (XS, S, M, L, XL ... 4XL)
-                            </option>
-                          </select>
-                        </div>
+                    <div>
+                      <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                        Batas Peringatan Stok
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={draft.minStock}
+                        onChange={(e) =>
+                          updateDraft(idx, {
+                            minStock: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        placeholder="5"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm tabular-nums text-zinc-900 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Row 4: Harga Beli & Harga Jual (STD & JMB) */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                    <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-zinc-900">
+                          Harga Beli
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateDraft(idx, {
+                              jumboPurchasePrice: draft.purchasePrice,
+                            })
+                          }
+                          className="text-xs font-medium text-zinc-600 hover:text-zinc-950 hover:underline cursor-pointer"
+                        >
+                          Samakan Jumbo
+                        </button>
                       </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-2.5">
-                        {sizesList.map((label) => (
-                          <div
-                            key={label}
-                            className="rounded-xl border border-gray-200 p-2.5 bg-gray-50/70 text-center space-y-1.5 focus-within:border-[#2A2B2D] focus-within:bg-white"
-                          >
-                            <span className="block text-xs font-bold text-gray-800">
-                              {label}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-600 mb-1">
+                            STD (13½–16)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                              Rp
                             </span>
                             <input
                               type="number"
                               min={0}
-                              value={draft.initialQtys[label] ?? 0}
-                              onChange={(e) => {
-                                const val = Math.max(0, Number(e.target.value) || 0);
+                              value={draft.purchasePrice || ""}
+                              onChange={(e) =>
                                 updateDraft(idx, {
-                                  initialQtys: {
-                                    ...draft.initialQtys,
-                                    [label]: val,
-                                  },
-                                });
-                              }}
-                              className="w-full min-h-[38px] rounded-lg border border-gray-300 px-2 text-sm text-center font-bold tabular-nums bg-white"
+                                  purchasePrice: Number(e.target.value) || 0,
+                                })
+                              }
+                              placeholder="0"
+                              className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
                             />
                           </div>
-                        ))}
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-600 mb-1">
+                            JMB (16½–17½)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                              Rp
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draft.jumboPurchasePrice || ""}
+                              onChange={(e) =>
+                                updateDraft(idx, {
+                                  jumboPurchasePrice: Number(e.target.value) || 0,
+                                })
+                              }
+                              placeholder="0"
+                              className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                            />
+                          </div>
+                        </div>
                       </div>
+                    </div>
 
-                      <div className="flex justify-end text-xs text-gray-600 font-medium pt-1">
-                        Total Stok Awal Produk Ini:{" "}
-                        <strong className="text-[#2A2B2D] ml-1 tabular-nums">
-                          {totalStockForDraft} {draft.uom}
-                        </strong>
+                    <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-zinc-900">
+                          Harga Jual
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateDraft(idx, {
+                              jumboPrice: draft.price,
+                            })
+                          }
+                          className="text-xs font-medium text-zinc-600 hover:text-zinc-950 hover:underline cursor-pointer"
+                        >
+                          Samakan Jumbo
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-600 mb-1">
+                            STD (13½–16)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                              Rp
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draft.price || ""}
+                              onChange={(e) =>
+                                updateDraft(idx, {
+                                  price: Number(e.target.value) || 0,
+                                })
+                              }
+                              placeholder="0"
+                              className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-600 mb-1">
+                            JMB (16½–17½)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                              Rp
+                            </span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draft.jumboPrice || ""}
+                              onChange={(e) =>
+                                updateDraft(idx, {
+                                  jumboPrice: Number(e.target.value) || 0,
+                                })
+                              }
+                              placeholder="0"
+                              className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                            />
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
+
+                  {/* Row 5: Stok Awal per Ukuran (Format Alisan: 13½ s/d 17½) */}
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-sm font-medium text-zinc-800">
+                        Stok Awal per Ukuran (13½ s/d 17½)
+                      </label>
+                      <span className="text-xs text-zinc-500 tabular-nums">
+                        Total:{" "}
+                        <strong className="text-zinc-900">
+                          {totalStockForDraft}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-9 gap-2">
+                      {ALISAN_NUMERIC_SIZES.map((label) => (
+                        <div
+                          key={label}
+                          className="rounded-lg border border-zinc-200 p-2 bg-zinc-50/50 text-center space-y-1 focus-within:border-zinc-900 focus-within:bg-white transition-colors"
+                        >
+                          <span className="block text-xs font-bold text-zinc-800">
+                            {label}
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            value={draft.initialQtys[label] ?? 0}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateDraft(idx, {
+                                initialQtys: {
+                                  ...draft.initialQtys,
+                                  [label]: val,
+                                },
+                              });
+                            }}
+                            className="w-full min-h-[38px] rounded-md border border-zinc-200 px-1.5 text-sm text-center font-medium tabular-nums bg-white outline-none focus:border-zinc-900"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Footer tombol langsung di bawah card terakhir */}
+                  {idx === newProducts.length - 1 && (
+                    <div className="pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={addAnotherDraft}
+                        className="min-h-[44px] px-4 rounded-lg border border-dashed border-zinc-300 hover:border-zinc-900 text-zinc-700 hover:text-zinc-950 text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <span>+</span> Tambah Produk Lain
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+                        <button
+                          type="button"
+                          onClick={() => setTab("catalog")}
+                          className="min-h-[44px] px-5 rounded-lg border border-zinc-200 text-sm font-medium text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={handleSaveNewProducts}
+                          className="min-h-[44px] px-5 rounded-lg bg-[#18181B] hover:bg-black disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
+                        >
+                          <svg
+                            className="w-4 h-4"
+                            viewBox="0 0 20 20"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.8"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M15.5 17H4.5A1.5 1.5 0 0 1 3 15.5V4.5A1.5 1.5 0 0 1 4.5 3h8.4L17 7.1v8.4A1.5 1.5 0 0 1 15.5 17z"
+                              strokeLinejoin="round"
+                            />
+                            <path d="M6.5 3v4h6V3M6.5 17v-5h7v5" strokeLinejoin="round" />
+                          </svg>
+                          <span>
+                            {saving
+                              ? "Menyimpan..."
+                              : newProducts.length > 1
+                                ? `Simpan Produk (${newProducts.length})`
+                                : "Simpan Produk"}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
-          </div>
-
-          {/* Tombol Tambahkan Produk Lain di Bawah Produk 1/Terakhir */}
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={addAnotherDraft}
-              className="min-h-[48px] px-6 rounded-xl border-2 border-dashed border-[#2A2B2D]/40 hover:border-[#2A2B2D] text-[#2A2B2D] hover:bg-[#2A2B2D]/5 text-sm font-bold flex items-center gap-2 transition-colors"
-            >
-              <span className="text-base font-bold">+</span> Tambahkan Produk Lain
-            </button>
-          </div>
-
-          {/* Action Bar Bawah (Sticky Simpan Semua) */}
-          <div className="sticky bottom-4 z-20 bg-white/95 backdrop-blur-sm border border-gray-200 rounded-2xl p-4 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-gray-600">
-              Menyiapkan <strong className="text-gray-900">{newProducts.length} produk</strong> untuk disimpan ke katalog stok.
-            </div>
-
-            <div className="flex items-center gap-2 self-end sm:self-auto">
-              <button
-                type="button"
-                onClick={() => setTab("catalog")}
-                className="min-h-[44px] px-5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleSaveNewProducts}
-                className="min-h-[44px] px-6 rounded-xl bg-[#2A2B2D] hover:bg-[#162C48] disabled:opacity-60 text-white text-sm font-bold shadow-md shadow-[#2A2B2D]/20"
-              >
-                {saving
-                  ? "Menyimpan Produk..."
-                  : `Simpan Semua Produk (${newProducts.length})`}
-              </button>
-            </div>
           </div>
         </div>
       )}
 
       {/* ============================================================== */}
-      {/* HALAMAN EDIT PRODUK (NON-POPUP) */}
+      {/* HALAMAN EDIT PRODUK (SIMPLE CLEAN LAYOUT) */}
       {/* ============================================================== */}
       {tab === "edit" && editingProd && (
-        <div className="bg-white border border-gray-200 rounded-2xl p-5 sm:p-6 space-y-6 shadow-sm">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-200 pb-4">
+        <div className="space-y-5">
+          <div className="flex items-start gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingProd(null);
+                setTab("catalog");
+              }}
+              aria-label="Kembali ke Management Stok"
+              className="w-10 h-10 mt-0.5 rounded-lg inline-flex items-center justify-center text-zinc-700 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors cursor-pointer shrink-0"
+            >
+              <svg
+                className="w-5 h-5"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                aria-hidden="true"
+              >
+                <path
+                  d="M15.5 10h-11m0 0l4.5 4.5M4.5 10L9 5.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
             <div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingProd(null);
-                    setTab("catalog");
-                  }}
-                  className="min-h-[38px] px-3 rounded-lg border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50"
-                >
-                  ← Kembali
-                </button>
-                <h2 className="text-lg font-bold text-gray-900">
-                  Edit Data Produk: {editingProd.name}
-                </h2>
-              </div>
-              <p className="text-xs text-gray-500 mt-1">
-                Perbarui identitas kemeja, kode gudang, harga standar dan jumbo.
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-950">
+                Edit Produk
+              </h1>
+              <p className="text-sm text-zinc-500 mt-0.5">
+                Perbarui data {editingProd.name}
               </p>
             </div>
           </div>
 
-          <div className="space-y-6">
-            {/* Bagian 1: Identitas */}
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 sm:p-6 space-y-5">
             <div>
-              <div className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-[#2A2B2D]" />
-                Informasi Utama Kemeja
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Kode Gudang
-                  </label>
-                  <input
-                    type="text"
-                    value={editWarehouseCode}
-                    onChange={(e) => setEditWarehouseCode(e.target.value)}
-                    placeholder="B1 / PUTIH / C6"
-                    className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm font-mono bg-white"
-                  />
-                  <p className="text-[11px] text-gray-500 mt-1">
-                    Kode acuan stok internal (tidak tampil di invoice).
-                  </p>
-                </div>
+              <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                Nama Produk &amp; Warna <span className="text-rose-600">*</span>
+              </label>
+              <input
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                required
+                className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm text-zinc-900 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+              />
+            </div>
 
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Nama Produk & Warna <span className="text-rose-600">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={editName}
-                    onChange={(e) => setEditName(e.target.value)}
-                    required
-                    className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm bg-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    SKU / Barcode
-                  </label>
-                  <input
-                    type="text"
-                    value={editSku}
-                    onChange={(e) => setEditSku(e.target.value)}
-                    className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm font-mono bg-white"
-                  />
-                </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                  Kode Gudang
+                </label>
+                <input
+                  type="text"
+                  value={editWarehouseCode}
+                  onChange={(e) => setEditWarehouseCode(e.target.value)}
+                  placeholder="Contoh: B1, PUTIH, C6"
+                  className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm font-mono text-zinc-900 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Model Lengan
-                  </label>
-                  <select
-                    value={editSleeve}
-                    onChange={(e) => setEditSleeve(e.target.value)}
-                    className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                  >
-                    <option value="Lengan Panjang">Lengan Panjang</option>
-                    <option value="Lengan Pendek">Lengan Pendek</option>
-                    <option value="Lainnya">Lainnya</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Bentuk / Fit
-                  </label>
-                  <select
-                    value={editFit}
-                    onChange={(e) => setEditFit(e.target.value)}
-                    className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                  >
-                    <option value="Reguler">Reguler</option>
-                    <option value="Slim Fit">Slim Fit</option>
-                    <option value="Lainnya">Lainnya</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Batas Peringatan Stok
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      value={editMinStock}
-                      onChange={(e) =>
-                        setEditMinStock(Math.max(0, Number(e.target.value) || 0))
-                      }
-                      className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
-                    />
-                    <span className="text-xs text-gray-500 font-medium">Pcs</span>
-                  </div>
-                </div>
+              <div>
+                <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                  SKU
+                </label>
+                <input
+                  type="text"
+                  value={editSku}
+                  onChange={(e) => setEditSku(e.target.value)}
+                  placeholder="Contoh: B1-REGLS"
+                  className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm font-mono text-zinc-900 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                />
               </div>
             </div>
 
-            {/* Bagian 2: Skema Harga (Dikelompokkan by Harga Beli & Harga Jual) */}
-            <div className="pt-2 border-t border-gray-100">
-              <div className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-3 flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                Struktur Harga Kemeja
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                  Model Lengan
+                </label>
+                <ModernSelect
+                  value={editSleeve}
+                  onChange={setEditSleeve}
+                  options={SLEEVE_OPTIONS}
+                  ariaLabel="Model Lengan"
+                />
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Box 1: HARGA BELI */}
-                <div className="rounded-xl border border-blue-200/80 bg-blue-50/30 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-xs font-bold text-[#2A2B2D] block">
-                        Harga Beli
-                      </span>
-                      <span className="text-[11px] text-gray-500">
-                        Biaya beli dari supplier
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setEditJumboPurchasePrice(editPurchasePrice)}
-                      className="text-xs font-semibold text-[#2A2B2D] hover:underline"
-                    >
-                      Samakan Jumbo
-                    </button>
-                  </div>
+              <div>
+                <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                  Bentuk / Fit
+                </label>
+                <ModernSelect
+                  value={editFit}
+                  onChange={setEditFit}
+                  options={FIT_OPTIONS}
+                  ariaLabel="Bentuk / Fit"
+                />
+              </div>
 
-                  <div className="grid grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="block text-xs font-medium text-gray-700 mb-1">
-                        Ukuran Standard
-                      </label>
+              <div>
+                <label className="block text-sm font-medium text-zinc-800 mb-1.5">
+                  Batas Peringatan Stok
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editMinStock}
+                  onChange={(e) =>
+                    setEditMinStock(Math.max(0, Number(e.target.value) || 0))
+                  }
+                  className="w-full min-h-[44px] rounded-lg border border-zinc-200 px-3.5 text-sm tabular-nums text-zinc-900 bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-zinc-900">
+                    Harga Beli
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditJumboPurchasePrice(editPurchasePrice)}
+                    className="text-xs font-medium text-zinc-600 hover:text-zinc-950 hover:underline cursor-pointer"
+                  >
+                    Samakan Jumbo
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-600 mb-1">
+                      STD (13½–16)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                        Rp
+                      </span>
                       <input
                         type="number"
                         min={0}
@@ -1262,13 +1215,18 @@ export function StockManager() {
                         onChange={(e) =>
                           setEditPurchasePrice(Number(e.target.value) || 0)
                         }
-                        className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
                       />
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-gray-700 mb-1">
-                        Ukuran Jumbo
-                      </label>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-600 mb-1">
+                      JMB (16½–17½)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                        Rp
+                      </span>
                       <input
                         type="number"
                         min={0}
@@ -1276,49 +1234,52 @@ export function StockManager() {
                         onChange={(e) =>
                           setEditJumboPurchasePrice(Number(e.target.value) || 0)
                         }
-                        className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
                       />
                     </div>
                   </div>
                 </div>
+              </div>
 
-                {/* Box 2: HARGA JUAL */}
-                <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/30 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-xs font-bold text-emerald-900 block">
-                        Harga Jual
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-zinc-900">
+                    Harga Jual
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditJumboPrice(editPrice)}
+                    className="text-xs font-medium text-zinc-600 hover:text-zinc-950 hover:underline cursor-pointer"
+                  >
+                    Samakan Jumbo
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-600 mb-1">
+                      STD (13½–16)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                        Rp
                       </span>
-                      <span className="text-[11px] text-gray-500">
-                        Harga penjualan ke customer
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setEditJumboPrice(editPrice)}
-                      className="text-xs font-semibold text-emerald-800 hover:underline"
-                    >
-                      Samakan Jumbo
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="block text-xs font-medium text-gray-700 mb-1">
-                        Ukuran Standard
-                      </label>
                       <input
                         type="number"
                         min={0}
                         value={editPrice}
                         onChange={(e) => setEditPrice(Number(e.target.value) || 0)}
-                        className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
                       />
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-gray-700 mb-1">
-                        Ukuran Jumbo
-                      </label>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-600 mb-1">
+                      JMB (16½–17½)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                        Rp
+                      </span>
                       <input
                         type="number"
                         min={0}
@@ -1326,34 +1287,34 @@ export function StockManager() {
                         onChange={(e) =>
                           setEditJumboPrice(Number(e.target.value) || 0)
                         }
-                        className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm tabular-nums bg-white"
+                        className="w-full min-h-[44px] rounded-lg border border-zinc-200 pl-9 pr-3 text-sm tabular-nums bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none"
                       />
                     </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div className="pt-4 border-t border-gray-200 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setEditingProd(null);
-                setTab("catalog");
-              }}
-              className="min-h-[44px] px-5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleSaveEditProduct}
-              className="min-h-[44px] px-6 rounded-xl bg-[#2A2B2D] hover:bg-[#162C48] disabled:opacity-60 text-white text-sm font-bold shadow-md shadow-[#2A2B2D]/20"
-            >
-              {saving ? "Menyimpan Perubahan..." : "Simpan Perubahan Produk"}
-            </button>
+            <div className="pt-4 border-t border-zinc-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingProd(null);
+                  setTab("catalog");
+                }}
+                className="min-h-[44px] px-5 rounded-lg border border-zinc-200 text-sm font-medium text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSaveEditProduct}
+                className="min-h-[44px] px-5 rounded-lg bg-[#18181B] hover:bg-black disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                <span>{saving ? "Menyimpan..." : "Simpan Perubahan"}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1362,127 +1323,441 @@ export function StockManager() {
       {/* TAB 1: KATALOG STOK */}
       {/* ============================================================== */}
       {tab === "catalog" && (
-        <div className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 space-y-4">
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari SKU, kode gudang, atau nama kemeja Alisan..."
-            className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm"
-          />
-
-          {loading ? (
-            <div className="py-12 text-center text-sm text-gray-500">
-              Memuat data stok...
+        <div className="space-y-4">
+          {/* Toolbar Search & Filter */}
+          <div className="bg-white border border-zinc-200 rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="relative flex-1 min-w-0">
+              <svg
+                className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                aria-hidden="true"
+              >
+                <circle cx="9" cy="9" r="5.5" />
+                <path d="M13.5 13.5L17 17" strokeLinecap="round" />
+              </svg>
+              <label htmlFor="stock-search" className="sr-only">
+                Cari produk berdasarkan nama, SKU, atau kode gudang
+              </label>
+              <input
+                id="stock-search"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari produk berdasarkan nama, SKU, atau kode gudang..."
+                className="w-full min-h-[44px] rounded-lg border border-zinc-200 bg-white pl-10 pr-3.5 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900 outline-none transition-colors"
+              />
             </div>
-          ) : filteredProducts.length === 0 ? (
-            <div className="py-12 text-center text-sm text-gray-500">
-              Belum ada produk terdaftar. Klik &quot;+ Tambah Produk Baru&quot; untuk memulai.
+
+            <div className="flex items-center gap-2 shrink-0">
+              <svg
+                className="w-4 h-4 text-zinc-500 shrink-0 hidden sm:block"
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                aria-hidden="true"
+              >
+                <path
+                  d="M3 4.5h14l-5.5 6.2v4.3l-3 1.5v-5.8L3 4.5z"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <label htmlFor="stock-status-filter" className="sr-only">
+                Filter status stok
+              </label>
+              <ModernSelect
+                id="stock-status-filter"
+                value={statusFilter}
+                onChange={(val) =>
+                  setStatusFilter(
+                    val as "all" | "in_stock" | "low_stock" | "out_of_stock"
+                  )
+                }
+                options={STATUS_FILTER_OPTIONS}
+                ariaLabel="Filter status stok"
+                className="w-full sm:w-44"
+              />
             </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredProducts.map((p) => {
-                const isLow = p.totalQty <= p.minStock;
-                return (
-                  <div
-                    key={p.id}
-                    className="border border-gray-200 rounded-xl p-4 space-y-3"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {p.warehouseCode && (
-                            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-[#2A2B2D]/10 text-[#2A2B2D]">
-                              Gudang: {p.warehouseCode}
-                            </span>
-                          )}
-                          {p.sku && (
-                            <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded bg-gray-100 text-gray-700">
-                              {p.sku}
-                            </span>
-                          )}
-                          <h3 className="font-bold text-gray-900">{p.name}</h3>
-                          {isLow && (
-                            <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                              Stok Menipis
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-gray-500 mt-1">
-                          {p.sleeveType} · {p.fitType} · Standar (14–16):{" "}
-                          <strong className="text-gray-800 tabular-nums">
-                            {formatRupiah(p.purchasePrice || 0)}
-                          </strong>{" "}
-                          /{" "}
-                          <strong className="text-gray-800 tabular-nums">
-                            {formatRupiah(p.price)}
-                          </strong>
-                          {(p.jumboPrice > 0 || p.jumboPurchasePrice > 0) && (
-                            <>
-                              {" "}· Jumbo (16½–17½):{" "}
-                              <strong className="text-gray-800 tabular-nums">
-                                {formatRupiah(p.jumboPurchasePrice || 0)}
-                              </strong>{" "}
-                              /{" "}
-                              <strong className="text-gray-800 tabular-nums">
-                                {formatRupiah(p.jumboPrice || 0)}
-                              </strong>
-                            </>
-                          )}{" "}
-                          · Total:{" "}
-                          <strong className="text-[#2A2B2D] tabular-nums">
-                            {p.totalQty} {p.uom}
-                          </strong>
-                        </p>
-                      </div>
+          </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => startEditPage(p)}
-                          className="min-h-[38px] px-3 rounded-lg border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteProduct(p)}
-                          className="min-h-[38px] px-3 rounded-lg border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-                        >
-                          Hapus
-                        </button>
-                      </div>
-                    </div>
+          {/* Table Container */}
+          <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
+            {loading ? (
+              <div className="py-16 text-center space-y-2">
+                <div className="inline-block w-5 h-5 border-2 border-zinc-300 border-t-zinc-900 rounded-full animate-spin" />
+                <p className="text-sm text-zinc-500">
+                  Memuat daftar stok kemeja Alisan...
+                </p>
+              </div>
+            ) : loadError ? (
+              <div className="py-14 px-4 text-center space-y-3">
+                <p className="text-sm font-medium text-rose-700">{loadError}</p>
+                <button
+                  type="button"
+                  onClick={fetchStock}
+                  className="min-h-[44px] px-4 rounded-lg bg-[#18181B] hover:bg-black text-white text-sm font-semibold cursor-pointer"
+                >
+                  Coba Muat Ulang
+                </button>
+              </div>
+            ) : products.length === 0 ? (
+              <div className="py-16 px-4 text-center space-y-3">
+                <p className="text-sm font-medium text-zinc-800">
+                  Belum ada produk terdaftar di katalog stok.
+                </p>
+                <p className="text-xs text-zinc-500">
+                  Tambahkan produk kemeja Alisan pertama Anda beserta stok awal per ukuran.
+                </p>
+                <button
+                  type="button"
+                  onClick={startCreatePage}
+                  className="min-h-[44px] px-4 rounded-lg bg-[#18181B] hover:bg-black text-white text-sm font-semibold cursor-pointer"
+                >
+                  + Tambah Produk
+                </button>
+              </div>
+            ) : filteredProducts.length === 0 ? (
+              <div className="py-14 px-4 text-center space-y-3">
+                <p className="text-sm font-medium text-zinc-800">
+                  Tidak ada produk yang cocok dengan pencarian atau filter Anda.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch("");
+                    setStatusFilter("all");
+                  }}
+                  className="min-h-[44px] px-4 rounded-lg border border-zinc-300 text-sm font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Reset Pencarian & Filter
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Desktop Table View */}
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-zinc-50/90 border-b border-zinc-200 text-xs font-semibold text-zinc-600">
+                        <th className="py-3.5 pl-5 pr-3">Kode</th>
+                        <th className="py-3.5 px-3">Nama Produk</th>
+                        <th className="py-3.5 px-3">SKU</th>
+                        <th className="py-3.5 px-3">Stok per Ukuran</th>
+                        <th className="py-3.5 px-3 text-right">Total</th>
+                        <th className="py-3.5 px-3 text-right">Harga Jual</th>
+                        <th className="py-3.5 px-3 text-center">Status</th>
+                        <th className="py-3.5 pl-3 pr-5 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100 text-sm">
+                      {filteredProducts.map((p) => {
+                        const isOut = p.totalQty === 0;
+                        const isLow = p.totalQty > 0 && p.totalQty <= p.minStock;
+                        const statusLabel = isOut
+                          ? "Habis"
+                          : isLow
+                            ? "Stok Menipis"
+                            : "Tersedia";
+                        const statusClass = isOut
+                          ? "bg-rose-50 text-rose-700"
+                          : isLow
+                            ? "bg-amber-50 text-amber-800"
+                            : "bg-emerald-50 text-emerald-700";
 
-                    {/* Grid Ukuran & Qty */}
-                    {p.sizes.length > 0 && (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-2 pt-2 border-t border-gray-100">
-                        {p.sizes.map((s) => (
-                          <div
-                            key={s.id}
-                            className={`rounded-lg border px-2.5 py-2 text-center ${
-                              s.qty === 0
-                                ? "bg-gray-50 border-gray-200 text-gray-400"
-                                : s.qty <= 2
-                                  ? "bg-amber-50/60 border-amber-200 text-amber-900"
-                                  : "bg-white border-gray-200 text-gray-900"
-                            }`}
+                        return (
+                          <tr
+                            key={p.id}
+                            className="hover:bg-zinc-50/70 transition-colors"
                           >
-                            <div className="text-[11px] font-semibold">
-                              {s.sizeLabel}
+                            {/* Kode Gudang */}
+                            <td className="py-3.5 pl-5 pr-3 align-middle whitespace-nowrap">
+                              <span className="font-mono text-xs font-semibold text-zinc-900">
+                                {p.warehouseCode || "-"}
+                              </span>
+                            </td>
+
+                            {/* Nama Produk */}
+                            <td className="py-3.5 px-3 align-middle">
+                              <div className="min-w-[180px]">
+                                <div className="font-semibold text-zinc-900 leading-snug">
+                                  {p.name}
+                                </div>
+                                <div className="text-xs text-zinc-500 mt-0.5">
+                                  {p.sleeveType} · {p.fitType}
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* SKU */}
+                            <td className="py-3.5 px-3 align-middle whitespace-nowrap">
+                              <span className="font-mono text-xs text-zinc-600">
+                                {p.sku || "-"}
+                              </span>
+                            </td>
+
+                            {/* Stok per Ukuran */}
+                            <td className="py-3.5 px-3 align-middle">
+                              {(() => {
+                                const visibleSizes = getVisibleCatalogSizes(p.sizes);
+                                if (visibleSizes.length === 0) {
+                                  return <span className="text-xs text-zinc-400">-</span>;
+                                }
+                                return (
+                                  <div className="grid grid-cols-4 gap-1.5 w-[280px]">
+                                    {visibleSizes.map((s) => {
+                                      const shortLabel = s.sizeLabel
+                                        .split("/")[0]
+                                        .trim();
+                                      return (
+                                        <span
+                                          key={s.id}
+                                          title={`Ukuran ${s.sizeLabel}: ${s.qty} ${p.uom}`}
+                                          className={`inline-flex items-center justify-center gap-0.5 h-7 px-1.5 rounded-md border text-xs tabular-nums whitespace-nowrap ${
+                                            s.qty === 0
+                                              ? "bg-zinc-50 border-zinc-200/70 text-zinc-400"
+                                              : s.qty <= 2
+                                                ? "bg-amber-50/80 border-amber-200 text-amber-900"
+                                                : "bg-white border-zinc-200 text-zinc-800"
+                                          }`}
+                                        >
+                                          <span className="font-bold">
+                                            {shortLabel}:
+                                          </span>
+                                          <span className="font-normal">
+                                            {s.qty}
+                                          </span>
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              })()}
+                            </td>
+
+                            {/* Total Stok */}
+                            <td className="py-3.5 px-3 align-middle text-right whitespace-nowrap tabular-nums">
+                              <span className="font-semibold text-zinc-900">
+                                {p.totalQty}
+                              </span>
+                            </td>
+
+                            {/* Harga Jual (2 baris STD & JMB dengan styling seragam) */}
+                            <td className="py-3.5 px-3 align-middle text-right whitespace-nowrap tabular-nums">
+                              <div className="inline-flex flex-col gap-0.5 text-xs font-medium text-zinc-900">
+                                <div className="flex items-center justify-between gap-2.5">
+                                  <span className="text-zinc-500">STD</span>
+                                  <span>{formatRupiah(p.price)}</span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2.5">
+                                  <span className="text-zinc-500">JMB</span>
+                                  <span>
+                                    {p.jumboPrice > 0
+                                      ? formatRupiah(p.jumboPrice)
+                                      : "-"}
+                                  </span>
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* Status Pill */}
+                            <td className="py-3.5 px-3 align-middle text-center whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold ${statusClass}`}
+                              >
+                                {statusLabel}
+                              </span>
+                            </td>
+
+                            {/* Aksi */}
+                            <td className="py-3.5 pl-3 pr-5 align-middle text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditPage(p)}
+                                  aria-label={`Edit ${p.name}`}
+                                  title="Edit produk"
+                                  className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-zinc-700 hover:text-black hover:bg-zinc-100 cursor-pointer transition-colors"
+                                >
+                                  <svg
+                                    className="w-4 h-4"
+                                    viewBox="0 0 20 20"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.7"
+                                    aria-hidden="true"
+                                  >
+                                    <path
+                                      d="M11 4H4.5A1.5 1.5 0 0 0 3 5.5v10A1.5 1.5 0 0 0 4.5 17h10a1.5 1.5 0 0 0 1.5-1.5V9"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                    />
+                                    <path
+                                      d="M14.7 3.3a1.5 1.5 0 0 1 2.1 2.1L10 12.2l-2.8.7.7-2.8 6.8-6.8z"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                    />
+                                  </svg>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteProduct(p)}
+                                  aria-label={`Hapus ${p.name}`}
+                                  title="Hapus produk"
+                                  className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-rose-600 hover:text-rose-700 hover:bg-rose-50 cursor-pointer transition-colors"
+                                >
+                                  <svg
+                                    className="w-4 h-4"
+                                    viewBox="0 0 20 20"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.7"
+                                    aria-hidden="true"
+                                  >
+                                    <path
+                                      d="M4 6h12M8 6V4.5A1.5 1.5 0 0 1 9.5 3h1A1.5 1.5 0 0 1 12 4.5V6m2.5 0-.7 9.6A1.5 1.5 0 0 1 12.3 17H7.7a1.5 1.5 0 0 1-1.5-1.4L5.5 6"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                    />
+                                  </svg>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile & Tablet Card List View */}
+                <div className="lg:hidden divide-y divide-zinc-200">
+                  {filteredProducts.map((p) => {
+                    const isOut = p.totalQty === 0;
+                    const isLow = p.totalQty > 0 && p.totalQty <= p.minStock;
+                    const statusLabel = isOut
+                      ? "Habis"
+                      : isLow
+                        ? "Stok Menipis"
+                        : "Tersedia";
+                    const statusClass = isOut
+                      ? "bg-rose-50 text-rose-700"
+                      : isLow
+                        ? "bg-amber-50 text-amber-800"
+                        : "bg-emerald-50 text-emerald-700";
+
+                    return (
+                      <div key={p.id} className="p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
+                              <span className="font-mono font-semibold text-zinc-900">
+                                {p.warehouseCode || "-"}
+                              </span>
+                              {p.sku && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono text-zinc-600">
+                                    {p.sku}
+                                  </span>
+                                </>
+                              )}
                             </div>
-                            <div className="text-sm font-bold tabular-nums mt-0.5">
-                              {s.qty}
+                            <h3 className="font-semibold text-zinc-900 text-sm leading-snug mt-0.5">
+                              {p.name}
+                            </h3>
+                            <p className="text-xs text-zinc-500 mt-0.5">
+                              {p.sleeveType} · {p.fitType}
+                            </p>
+                          </div>
+
+                          <span
+                            className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold shrink-0 ${statusClass}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3 text-xs bg-zinc-50 rounded-lg px-3 py-2">
+                          <div>
+                            <span className="text-zinc-500">Total: </span>
+                            <strong className="text-zinc-900 tabular-nums">
+                              {p.totalQty}
+                            </strong>
+                          </div>
+                          <div className="flex flex-col gap-0.5 text-xs font-medium text-zinc-900 tabular-nums">
+                            <div className="flex items-center justify-between gap-2.5">
+                              <span className="text-zinc-500">STD</span>
+                              <span>{formatRupiah(p.price)}</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2.5">
+                              <span className="text-zinc-500">JMB</span>
+                              <span>
+                                {p.jumboPrice > 0
+                                  ? formatRupiah(p.jumboPrice)
+                                  : "-"}
+                              </span>
                             </div>
                           </div>
-                        ))}
+                        </div>
+
+                        {(() => {
+                          const visibleSizes = getVisibleCatalogSizes(p.sizes);
+                          if (visibleSizes.length === 0) return null;
+                          return (
+                            <div className="grid grid-cols-4 gap-1.5">
+                              {visibleSizes.map((s) => {
+                                const shortLabel = s.sizeLabel
+                                  .split("/")[0]
+                                  .trim();
+                                return (
+                                  <span
+                                    key={s.id}
+                                    className={`inline-flex items-center justify-center gap-0.5 h-7 px-1.5 rounded-md border text-xs tabular-nums whitespace-nowrap ${
+                                      s.qty === 0
+                                        ? "bg-zinc-50 border-zinc-200/70 text-zinc-400"
+                                        : s.qty <= 2
+                                          ? "bg-amber-50/80 border-amber-200 text-amber-900"
+                                          : "bg-white border-zinc-200 text-zinc-800"
+                                    }`}
+                                  >
+                                    <span className="font-bold">
+                                      {shortLabel}:
+                                    </span>
+                                    <span className="font-normal">{s.qty}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => startEditPage(p)}
+                            className="flex-1 min-h-[44px] rounded-lg border border-zinc-300 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 cursor-pointer"
+                          >
+                            Edit Produk
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteProduct(p)}
+                            className="min-h-[44px] px-4 rounded-lg border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                          >
+                            Hapus
+                          </button>
+                        </div>
                       </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -1552,7 +1827,7 @@ export function StockManager() {
                 <button
                   type="button"
                   onClick={handlePreviewImport}
-                  className="min-h-[44px] px-5 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] text-white text-sm font-semibold"
+                  className="min-h-[44px] px-5 rounded-lg bg-[#2A2B2D] hover:bg-black text-white text-sm font-semibold"
                 >
                   Proses & Cek Data
                 </button>
@@ -1618,7 +1893,7 @@ export function StockManager() {
                                     {row.productName}
                                   </span>
                                   <span className="block text-xs text-gray-500">
-                                    Ukuran: {row.matchedSize} (Sisa: {row.currentQty} →{" "}
+                                    Ukuran: {formatAlisanSizeDisplay(row.matchedSize || "")} (Sisa: {row.currentQty} →{" "}
                                     {tab === "reduce"
                                       ? Math.max(0, (row.currentQty || 0) - row.qty)
                                       : (row.currentQty || 0) + row.qty}
@@ -1660,7 +1935,7 @@ export function StockManager() {
                         className={`min-h-[44px] px-6 rounded-lg disabled:opacity-60 text-white text-sm font-semibold ${
                           tab === "reduce"
                             ? "bg-rose-700 hover:bg-rose-800"
-                            : "bg-[#2A2B2D] hover:bg-[#162C48]"
+                            : "bg-[#2A2B2D] hover:bg-black"
                         }`}
                       >
                         {saving
@@ -1697,7 +1972,7 @@ export function StockManager() {
                   const sizeChoices =
                     selectedProd && selectedProd.sizes.length > 0
                       ? selectedProd.sizes
-                      : getSizesByMode("paired").map((label) => ({
+                      : ALISAN_NUMERIC_SIZES.map((label) => ({
                           sizeLabel: label,
                           qty: 0,
                         }));
@@ -1711,45 +1986,39 @@ export function StockManager() {
                         <label className="block text-[11px] font-semibold uppercase text-gray-500 mb-1">
                           Nama Produk
                         </label>
-                        <select
-                          value={row.productId || ""}
-                          onChange={(e) =>
+                        <ModernSelect
+                          value={row.productId ? String(row.productId) : ""}
+                          onChange={(val) =>
                             updateMassRow(idx, {
-                              productId: Number(e.target.value),
+                              productId: Number(val) || 0,
                             })
                           }
-                          className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                        >
-                          <option value="">- Pilih Produk -</option>
-                          {products.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.warehouseCode ? `[${p.warehouseCode}] ` : ""}
-                              {p.sku ? `${p.sku} - ` : ""}
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
+                          placeholder="- Pilih Produk -"
+                          options={products.map((p) => ({
+                            value: String(p.id),
+                            label: `${p.warehouseCode ? `[${p.warehouseCode}] ` : ""}${p.sku ? `${p.sku} - ` : ""}${p.name}`,
+                          }))}
+                          ariaLabel="Nama Produk"
+                        />
                       </div>
 
                       <div className="md:col-span-4">
                         <label className="block text-[11px] font-semibold uppercase text-gray-500 mb-1">
                           Ukuran
                         </label>
-                        <select
+                        <ModernSelect
                           value={row.sizeLabel}
-                          onChange={(e) =>
-                            updateMassRow(idx, { sizeLabel: e.target.value })
+                          onChange={(val) =>
+                            updateMassRow(idx, { sizeLabel: val })
                           }
                           disabled={!row.productId}
-                          className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white disabled:bg-gray-100"
-                        >
-                          <option value="">- Pilih Ukuran -</option>
-                          {sizeChoices.map((s) => (
-                            <option key={s.sizeLabel} value={s.sizeLabel}>
-                              {s.sizeLabel} (Sisa: {s.qty})
-                            </option>
-                          ))}
-                        </select>
+                          placeholder="- Pilih Ukuran -"
+                          options={sizeChoices.map((s) => ({
+                            value: s.sizeLabel,
+                            label: `${formatAlisanSizeDisplay(s.sizeLabel)} (Sisa: ${s.qty})`,
+                          }))}
+                          ariaLabel="Ukuran"
+                        />
                       </div>
 
                       <div className="md:col-span-2">
@@ -1814,7 +2083,7 @@ export function StockManager() {
                   className={`min-h-[44px] px-6 rounded-lg disabled:opacity-60 text-white text-sm font-semibold ${
                     tab === "reduce"
                       ? "bg-rose-700 hover:bg-rose-800"
-                      : "bg-[#2A2B2D] hover:bg-[#162C48]"
+                      : "bg-[#2A2B2D] hover:bg-black"
                   }`}
                 >
                   {saving
@@ -1891,7 +2160,7 @@ export function StockManager() {
                 <button
                   type="button"
                   onClick={handlePreviewImport}
-                  className="min-h-[44px] px-5 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] text-white text-sm font-semibold"
+                  className="min-h-[44px] px-5 rounded-lg bg-[#2A2B2D] hover:bg-black text-white text-sm font-semibold"
                 >
                   Proses & Cek Data
                 </button>
@@ -1957,7 +2226,7 @@ export function StockManager() {
                                     {row.productName}
                                   </span>
                                   <span className="block text-xs text-gray-500">
-                                    Ukuran: {row.matchedSize} (Stok sistem saat ini: {row.currentQty})
+                                    Ukuran: {formatAlisanSizeDisplay(row.matchedSize || "")} (Stok sistem saat ini: {row.currentQty})
                                   </span>
                                 </div>
                               ) : (
@@ -1992,7 +2261,7 @@ export function StockManager() {
                         type="button"
                         disabled={saving}
                         onClick={() => handleApplyImport("opname")}
-                        className="min-h-[44px] px-6 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] disabled:opacity-60 text-white text-sm font-semibold"
+                        className="min-h-[44px] px-6 rounded-lg bg-[#2A2B2D] hover:bg-black disabled:opacity-60 text-white text-sm font-semibold"
                       >
                         {saving
                           ? "Memproses..."
@@ -2045,7 +2314,7 @@ export function StockManager() {
                         )}
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-2">
+                      <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-9 gap-2">
                         {p.sizes.map((s) => {
                           const key = `${p.id}::${s.sizeLabel}`;
                           const val = opnameMap[key] ?? "";
@@ -2058,7 +2327,7 @@ export function StockManager() {
                               className="rounded-lg border border-gray-200 p-2 bg-white space-y-1"
                             >
                               <div className="text-[11px] font-semibold text-gray-700 text-center">
-                                {s.sizeLabel}
+                                {formatAlisanSizeDisplay(s.sizeLabel)}
                               </div>
                               <div className="text-[10px] text-gray-400 text-center">
                                 Sistem: {s.qty}
@@ -2099,7 +2368,7 @@ export function StockManager() {
                   type="button"
                   disabled={saving}
                   onClick={handleSubmitOpname}
-                  className="min-h-[44px] px-6 rounded-lg bg-[#2A2B2D] hover:bg-[#162C48] disabled:opacity-60 text-white text-sm font-semibold"
+                  className="min-h-[44px] px-6 rounded-lg bg-[#2A2B2D] hover:bg-black disabled:opacity-60 text-white text-sm font-semibold"
                 >
                   {saving ? "Menyimpan Opname..." : "Simpan Hasil Opname Massal"}
                 </button>
@@ -2142,7 +2411,7 @@ export function StockManager() {
                           {m.productName || "-"}
                         </div>
                         <div className="text-xs text-gray-500">
-                          Ukuran: {m.sizeLabel} · Oleh: {m.createdBy}
+                          Ukuran: {formatAlisanSizeDisplay(m.sizeLabel)} · Oleh: {m.createdBy}
                         </div>
                       </td>
                       <td className="py-3 px-3">

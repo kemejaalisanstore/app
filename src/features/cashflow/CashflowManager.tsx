@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { ModernSelect } from "@/components/ModernSelect";
+import { ToastBanner } from "@/components/ToastBanner";
 import {
   formatDateID,
   formatRupiah,
@@ -243,18 +245,7 @@ export function CashflowManager() {
         </div>
       </div>
 
-      {feedback && (
-        <div
-          role="status"
-          className={`rounded-lg px-4 py-3 text-sm border ${
-            feedback.type === "ok"
-              ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-              : "bg-rose-50 border-rose-200 text-rose-800"
-          }`}
-        >
-          {feedback.text}
-        </div>
-      )}
+      <ToastBanner feedback={feedback} onClose={() => setFeedback(null)} />
 
       <div className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row gap-3">
@@ -265,15 +256,17 @@ export function CashflowManager() {
             placeholder="Cari kategori, keterangan, atau metode bayar..."
             className="flex-1 min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm"
           />
-          <select
+          <ModernSelect
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
-            className="min-h-[44px] rounded-lg border border-gray-300 px-3.5 text-sm bg-white sm:w-44"
-          >
-            <option value="ALL">Semua Arus</option>
-            <option value="income">Pemasukan</option>
-            <option value="expense">Pengeluaran</option>
-          </select>
+            onChange={(val) => setTypeFilter(val as typeof typeFilter)}
+            options={[
+              { value: "ALL", label: "Semua Arus" },
+              { value: "income", label: "Pemasukan" },
+              { value: "expense", label: "Pengeluaran" },
+            ]}
+            ariaLabel="Filter jenis arus kas"
+            className="sm:w-44"
+          />
         </div>
 
         {loading ? (
@@ -505,17 +498,12 @@ export function CashflowManager() {
                 <label className="block text-xs font-semibold uppercase text-gray-600 mb-1">
                   Kategori
                 </label>
-                <select
+                <ModernSelect
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full min-h-[44px] rounded-lg border border-gray-300 px-3 text-sm bg-white"
-                >
-                  {categoryChoices.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setCategory}
+                  options={categoryChoices.map((c) => ({ value: c, label: c }))}
+                  ariaLabel="Kategori cashflow"
+                />
               </div>
 
               <div>

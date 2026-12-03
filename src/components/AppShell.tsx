@@ -228,7 +228,7 @@ export function AppShell({ user, storeName, children }: AppShellProps) {
       {/* Desktop Sidebar */}
       <aside
         aria-label="Sidebar navigasi"
-        className={`hidden lg:flex flex-col shrink-0 sticky top-0 h-dvh bg-white border-r border-slate-200/80 transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        className={`hidden lg:flex flex-col shrink-0 self-start sticky top-0 h-dvh bg-white border-r border-slate-200/80 transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           collapsed ? "w-20" : "w-64"
         }`}
       >

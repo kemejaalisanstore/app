@@ -134,12 +134,21 @@ export interface SupplierDebtItem {
   subtotal: number;
 }
 
+export interface SupplierAdditionalFee {
+  label: string;
+  amount: number;
+}
+
 export const supplierDebts = pgTable("supplier_debts", {
   id: serial("id").primaryKey(),
   date: text("date").notNull(),
   dueDate: text("due_date").notNull().default(""),
   supplierName: text("supplier_name").notNull(),
   itemsJson: jsonb("items_json").$type<SupplierDebtItem[]>().notNull(),
+  additionalFeesJson: jsonb("additional_fees_json")
+    .$type<SupplierAdditionalFee[]>()
+    .notNull()
+    .default([]),
   totalAmount: integer("total_amount").notNull().default(0),
   paidAmount: integer("paid_amount").notNull().default(0),
   remainingDebt: integer("remaining_debt").notNull().default(0),

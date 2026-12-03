@@ -1,7 +1,11 @@
 import { desc } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@/db";
-import { supplierDebts, type SupplierDebtItem } from "@/db/schema";
+import {
+  supplierDebts,
+  type SupplierAdditionalFee,
+  type SupplierDebtItem,
+} from "@/db/schema";
 import { requireSession } from "@/lib/auth";
 
 export async function GET() {
@@ -39,10 +43,26 @@ export async function POST(request: Request) {
     );
   }
 
-  const totalAmount = items.reduce(
+  const additionalFees: SupplierAdditionalFee[] = Array.isArray(
+    body.additionalFeesJson
+  )
+    ? body.additionalFeesJson
+        .map((fee: { label?: unknown; amount?: unknown }) => ({
+          label: String(fee?.label || "").trim(),
+          amount: Math.max(0, Math.round(Number(fee?.amount) || 0)),
+        }))
+        .filter((f: SupplierAdditionalFee) => f.label !== "" || f.amount > 0)
+    : [];
+
+  const itemsTotal = items.reduce(
     (sum, item) => sum + (Number(item.qty) || 0) * (Number(item.purchasePrice) || 0),
     0
   );
+  const additionalTotal = additionalFees.reduce(
+    (sum, fee) => sum + fee.amount,
+    0
+  );
+  const totalAmount = itemsTotal + additionalTotal;
   const paidAmount = Math.max(0, Math.round(Number(body.paidAmount) || 0));
   const remainingDebt = Math.max(0, totalAmount - paidAmount);
   const status =
@@ -57,6 +77,7 @@ export async function POST(request: Request) {
       dueDate: String(body.dueDate || "").trim(),
       supplierName,
       itemsJson: items,
+      additionalFeesJson: additionalFees,
       totalAmount,
       paidAmount,
       remainingDebt,
